@@ -6,16 +6,26 @@ File:              src/worker/runtime.py
 Component:         Worker — Runtime
 Purpose:           Run the provider-neutral worker loop after composition is complete.
 Interacts With:    Redis Streams, domain, ports, and adapters
-Sprint/Task:       Sprint 1 — Project 1
+Sprint/Task:       Sprint 1 — Project 1 (Task 1.3 repair)
 Concepts:          Background processing, retries, idempotency
 Tools:             Python 3.12, OpenTelemetry
+
+Task 1.3 repair notes
+---------------------
+* The worker extracts the publisher's W3C Trace Context from
+  ``delivery.trace_carrier`` and starts ``coldline.process_exception`` as a
+  child of ``job_queue.publish``, so API and worker spans share one trace ID.
+* The completion time is taken as soon as the use case returns (terminal
+  state already persisted), before ``XACK``, so acknowledgement latency is
+  not counted as processing time.
+* The duration metric is recorded without a per-request label.
 """
 
 import asyncio
 import logging
 from datetime import UTC, datetime
 
-from opentelemetry import trace
+from opentelemetry import propagate, trace
 
 from domain.contracts import JobDelivery
 from ports import JobQueue
@@ -23,6 +33,14 @@ from worker.metrics import JOBS, QUEUE_DEPTH, QUEUE_PENDING, observe_processing_
 from worker.use_cases import ProcessingDisposition, WorkerApplication
 
 LOGGER = logging.getLogger(__name__)
+
+_ACK_DISPOSITIONS = frozenset(
+    {
+        ProcessingDisposition.ACK,
+        ProcessingDisposition.ACK_EXISTING,
+        ProcessingDisposition.ACK_MISSING,
+    }
+)
 
 
 async def run_loop(
@@ -76,16 +94,21 @@ async def _process_delivery(
         "coldline.message_id": delivery.message_id,
         "coldline.delivery_count": delivery.delivery_count,
     }
-    with tracer.start_as_current_span("coldline.process_exception", attributes=attributes):
+    # An empty carrier (entries published before the repair) yields an empty
+    # context, so the span falls back to a new root exactly as before.
+    parent_context = propagate.extract(delivery.trace_carrier or {})
+    with tracer.start_as_current_span(
+        "coldline.process_exception",
+        context=parent_context,
+        attributes=attributes,
+    ):
         disposition = await application.process(
             delivery.job,
             delivery_count=delivery.delivery_count,
         )
-        if disposition in {
-            ProcessingDisposition.ACK,
-            ProcessingDisposition.ACK_EXISTING,
-            ProcessingDisposition.ACK_MISSING,
-        }:
+        # The use case has already persisted the terminal state here.
+        completed_at = datetime.now(UTC)
+        if disposition in _ACK_DISPOSITIONS:
             await queue.acknowledge(delivery.message_id)
         if disposition is ProcessingDisposition.ACK_MISSING:
             LOGGER.warning(
@@ -94,13 +117,8 @@ async def _process_delivery(
                 delivery.message_id,
             )
         if disposition is ProcessingDisposition.ACK:
-            completed_at = datetime.now(UTC)
             JOBS.inc()
-            observe_processing_duration(
-                delivery.job.accepted_at,
-                completed_at,
-                request_id=delivery.job.exception_id,
-            )
+            observe_processing_duration(delivery.job.accepted_at, completed_at)
         LOGGER.info(
             "processed exception_id=%s disposition=%s",
             delivery.job.exception_id,

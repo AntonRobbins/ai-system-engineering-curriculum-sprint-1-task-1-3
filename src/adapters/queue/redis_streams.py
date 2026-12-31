@@ -6,20 +6,32 @@ File:              src/adapters/queue/redis_streams.py
 Component:         Adapter — Redis Streams
 Purpose:           Implement the supplied Redis Streams JobQueue adapter.
 Interacts With:    Domain contracts, ports, and local providers
-Sprint/Task:       Sprint 1 — Project 1
+Sprint/Task:       Sprint 1 — Project 1 (Task 1.3 repair)
 Concepts:          Boundary translation, deterministic infrastructure
 Tools:             Python 3.12, Redis, OpenTelemetry
+
+Task 1.3 repair notes
+---------------------
+* Trace propagation: ``publish`` now injects the active W3C Trace Context
+  (``traceparent`` and, when present, ``tracestate``/``baggage``) into the
+  stream entry beside the ``job`` field. Injection runs inside the
+  ``job_queue.publish`` span, so the carried parent is that span.
+* ``read`` and ``claim_stale`` return those fields as ``trace_carrier``
+  instead of an empty dict, so the worker can continue the same trace.
+* The ``job`` payload and the domain contract are unchanged; trace context
+  travels as transport metadata, not as business data.
 """
 
 from typing import cast
 
-from opentelemetry import trace
+from opentelemetry import propagate, trace
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
 from domain.contracts import ExceptionJob, JobDelivery
 
 _TRACER = trace.get_tracer(__name__)
+_JOB_FIELD = "job"
 
 
 def encode_job(job: ExceptionJob) -> str:
@@ -38,6 +50,8 @@ class RedisJobQueue:
     One stream carries the jobs. One consumer group tracks ownership and pending
     deliveries. The worker can claim an idle pending message after the configured
     recovery window, so a process restart does not discard accepted work.
+    Each entry also carries the publisher's trace context so the consumer span
+    joins the producer's trace.
     """
 
     def __init__(
@@ -68,19 +82,28 @@ class RedisJobQueue:
                 raise
 
     async def publish(self, job: ExceptionJob) -> str:
-        """Publish one job without provider-specific fields in the core contract."""
+        """Publish one job and the active trace context as one stream entry.
+
+        The carrier is filled inside ``job_queue.publish`` so the propagated
+        parent span is the publish span itself.
+        """
         with _TRACER.start_as_current_span(
             "job_queue.publish",
             attributes={"coldline.exception_id": job.exception_id},
         ):
-            message_id = await self._client.xadd(self._stream, {"job": encode_job(job)})
+            carrier: dict[str, str] = {}
+            propagate.inject(carrier)
+            # The job field is written last so a carrier key can never replace it.
+            fields: dict[str, str] = {**carrier, _JOB_FIELD: encode_job(job)}
+            message_id = await self._client.xadd(self._stream, fields)
         return _text(message_id)
 
     async def read(self, *, block_ms: int = 1000) -> JobDelivery | None:
         """Read at most one new group delivery within the bounded wait.
 
         Redis keeps the returned message in the pending list until the worker
-        explicitly acknowledges it after durable terminal persistence.
+        explicitly acknowledges it after durable terminal persistence. A ``>``
+        read only returns never-delivered entries, so the count is 1.
         """
         result = await self._client.xreadgroup(
             groupname=self._group,
@@ -95,16 +118,18 @@ class RedisJobQueue:
         message_id, fields = messages[0]
         return JobDelivery(
             message_id=_text(message_id),
-            job=decode_job(_field(fields, "job")),
+            job=decode_job(_field(fields, _JOB_FIELD)),
             delivery_count=1,
-            trace_carrier={},
+            trace_carrier=_trace_carrier(fields),
         )
 
     async def claim_stale(self, *, minimum_idle_ms: int) -> JobDelivery | None:
         """Take ownership of one idle pending message for restart recovery.
 
         The returned delivery count comes from Redis, not local memory. The use
-        case uses that durable count to enforce the three-attempt limit.
+        case uses that durable count to enforce the three-attempt limit. The
+        stored carrier is returned too, so a recovered attempt stays in the
+        original trace.
         """
         result = await self._client.xautoclaim(
             name=self._stream,
@@ -128,9 +153,9 @@ class RedisJobQueue:
         delivery_count = int(pending[0]["times_delivered"]) if pending else 1
         return JobDelivery(
             message_id=_text(message_id),
-            job=decode_job(_field(fields, "job")),
+            job=decode_job(_field(fields, _JOB_FIELD)),
             delivery_count=delivery_count,
-            trace_carrier={},
+            trace_carrier=_trace_carrier(fields),
         )
 
     async def acknowledge(self, message_id: str) -> None:
@@ -161,3 +186,17 @@ def _field(fields: dict[object, object], name: str) -> str | bytes:
     if name in fields:
         return cast(str | bytes, fields[name])
     return cast(str | bytes, fields[name.encode("utf-8")])
+
+
+def _trace_carrier(fields: dict[object, object]) -> dict[str, str]:
+    """Return every non-job field as a text propagation carrier.
+
+    Entries written before this repair have no carrier fields; they return an
+    empty dict, and the worker then starts a new root trace as before.
+    """
+    carrier: dict[str, str] = {}
+    for key, value in fields.items():
+        name = _text(cast(str | bytes, key))
+        if name != _JOB_FIELD:
+            carrier[name] = _text(cast(str | bytes, value))
+    return carrier
